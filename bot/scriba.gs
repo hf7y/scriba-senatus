@@ -1,345 +1,205 @@
-
 /**
- * Main function triggered on timer to check for formal acts or help requests.
+ * Scriba Senatus: reads motions and votes from mail, keeps them in a Google
+ * Sheet, and answers in the manner of the Senate. The procedure it follows is
+ * constitution/lex-orationis.md.
+ *
+ * Script properties:
+ *   SHEET_ID  the spreadsheet that holds the tabs below
+ *   MODE      "live" for the real Senate. Anything else is test mode, which
+ *             uses the "(test)" tabs, reads only mail the running user sent,
+ *             and writes back only to the running user.
+ *
+ * Tabs ("Motions (test)" and so on in test mode):
+ *   Roll      the Censor's roll: one senator's email address per row, column A
+ *   Motions   the log; see COL
+ *   Consulta  passed motions: number, date, Markdown
  */
+
+const COL = { time: 0, sender: 1, subject: 2, command: 3, body: 4, status: 5, faveo: 6, antiqvo: 7, abstineo: 8, number: 9 };
+const VOTES = ["FAVEO", "ANTIQVO", "ABSTINEO"];
+const INBOX_QUERY = 'is:unread {"PATRIBUS CONSCRIPTIS" subject:AUXILIUM subject:OPEM}';
+
+function isLive() {
+  return PropertiesService.getScriptProperties().getProperty("MODE") === "live";
+}
+
+function tab(name) {
+  const id = PropertiesService.getScriptProperties().getProperty("SHEET_ID");
+  if (!id) throw new Error("Set the script property SHEET_ID.");
+  const full = isLive() ? name : name + " (test)";
+  const sheet = SpreadsheetApp.openById(id).getSheetByName(full);
+  if (!sheet) throw new Error('The spreadsheet has no tab named "' + full + '".');
+  return sheet;
+}
+
+/** Runs on a timer. */
 function checkSenateInbox() {
-  var threads = GmailApp.search('is:unread');
-  for (var i = 0; i < threads.length; i++) {
-    var messages = threads[i].getMessages();
-    for (var j = 0; j < messages.length; j++) {
-      var msg = messages[j];
-      if (msg.isUnread()) {
-        var subject = msg.getSubject();
-        var body = msg.getPlainBody();
-        Logger.log("📜 Full raw body:\n" + body);
-
-        if (detectHelpRequest(subject, body)) {
-          Logger.log("🛎 Help request or malformed message detected.");
-          msg.reply(buildHelpMessage());
-          msg.markRead();
-          continue;
-        }
-
-        var result = isFormalSenateAct(body);
-
-        if (result.isValid) {
-          Logger.log("✅ Formal act detected: " + result.commandType);
-          handleSenateMessage(msg, result, body);
-        } else if (result.invocationFound && !result.commandFound) {
-          Logger.log("❌ Invocation found but no command.");
-          msg.reply("⚠️ Your message invoked the Senate but did not include a command (e.g., ROGO:, SECONDO:). Please try again.");
-        }
-
-        msg.markRead();
-      }
-    }
-  }
-}
-
-/**
- * Routes valid motions to the appropriate handler function.
- */
-function handleSenateMessage(msg, result, body) {
-  switch (result.commandType) {
-    case "ROGO":
-      onRogo(msg, result, body);
-      break;
-    case "SECONDO":
-      onSecondo(msg, result, body);
-      break;
-    case "DISCESSIO":
-      onDiscessio(msg, result, body);
-      break;
-    case "VOTE":
-      onVote(msg, result, body);
-      break;
-    default:
-      Logger.log("⚠️ Unrecognized command type.");
-  }
-}
-
-function onRogo(msg, result, body) {
-  Logger.log("📜 ROGO received from " + msg.getFrom());
-  msg.reply("📜 Scriba Senatus acknowledges your ROGO command. Awaiting SECONDO:");
-  logMotionToSheet(new Date(), msg.getFrom(), msg.getSubject(), "ROGO", body);
-}
-
-
-function onSecondo(msg, result, body) {
-  Logger.log("📣 SECONDO received from " + msg.getFrom());
-  updateMotionStatus(msg.getSubject(), "Seconded");
-  logMotionToSheet(new Date(), msg.getFrom(), msg.getSubject(), "SECONDO", body);
-  msg.reply("📣 SECONDO received. Debate may now commence.");
-}
-
-
-
-function onDiscessio(msg, result, body) {
-  Logger.log("🗳️ DISCESSIO received from " + msg.getFrom());
-  updateMotionStatus(msg.getSubject(), "In Voting");
-  logMotionToSheet(new Date(), msg.getFrom(), msg.getSubject(), "DISCESSIO", body);
-  msg.reply("🗳️ DISCESSIO received. Voting is now open. Senators may cast their votes with FAVEO, ANTIQVO, or ABSTINEO.");
-}
-
-
-
-function onVote(msg, result, body) {
-  Logger.log("🗳️ Vote received from " + msg.getFrom());
-  const vote = body.toUpperCase().trim();
-  recordVote(msg.getSubject(), vote);
-  msg.reply("🗳️ Vote recorded: " + vote);
-  checkVoteOutcome(msg.getSubject());
-}
-
-
-
-/**
- * Parses the message body to check for invocation and valid commands.
- * Fixes:
- *  - Only assigns the first command found
- *  - Sets commandType to null if no invocation
- */
-function isFormalSenateAct(body) {
-  var lines = body
-    .replace(/\r\n|\r|\n/g, '\n')  // Normalize all line breaks
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line.length > 0);
-
-  var foundInvocation = false;
-  var foundCommand = false;
-  var commandType = null;
-
-  Logger.log("📬 Inspecting lines in message:");
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i];
-    var upperLine = line.toUpperCase();
-    Logger.log("→ " + line);
-
-    if (!foundInvocation && upperLine.startsWith("PATRIBUS CONSCRIPTIS")) {
-      foundInvocation = true;
-    }
-
-    if (!foundCommand) {
-      if (upperLine.startsWith("ROGO:")) {
-        foundCommand = true;
-        commandType = "ROGO";
-      } else if (upperLine.startsWith("SECONDO:")) {
-        foundCommand = true;
-        commandType = "SECONDO";
-      } else if (upperLine.startsWith("DISCESSIO:")) {
-        foundCommand = true;
-        commandType = "DISCESSIO";
-      } else if (
-        upperLine === "FAVEO" ||
-        upperLine === "ANTIQVO" ||
-        upperLine === "ABSTINEO"
-      ) {
-        foundCommand = true;
-        commandType = "VOTE";
-      }
-    }
-  }
-
-  return {
-    isValid: foundInvocation && foundCommand,
-    invocationFound: foundInvocation,
-    commandFound: foundCommand,
-    commandType: foundInvocation ? commandType : null
-  };
-}
-
-
-/**
- * Detects whether a message should trigger a help response.
- */
-function detectHelpRequest(subject, body) {
-  var subj = subject.toUpperCase();
-  var bodyCheck = isFormalSenateAct(body);
-  return subj.includes("AUXILIUM") || subj.includes("OPEM") || !bodyCheck.invocationFound;
-}
-
-/**
- * Returns the ceremonial help message.
- */
-function buildHelpMessage() {
-  return (
-    "PATRIBUS CONSCRIPTIS:\n\n" +
-    "📜 Scriba Senatus stands ready to serve.\n\n" +
-    "Your message was not recognized as a formal act of the Senate.\n\n" +
-    "To submit a valid motion, begin your message body with:\n\n" +
-    "  PATRIBUS CONSCRIPTIS:\n\n" +
-    "And follow it with a command phrase on its own line, such as:\n\n" +
-    "  ROGO: That we hold a festival in the forum.\n\n" +
-    "Other recognized commands include:\n\n" +
-    "  SECONDO:\n" +
-    "  DISCESSIO:\n" +
-    "  FAVEO / ANTIQVO / ABSTINEO\n\n" +
-    "May your words find form in the voice of the Senate."
+  Logger.log("Scriba Senatus, " + (isLive() ? "LIVE" : "TEST") + " mode");
+  const roll = senators();
+  const query = isLive() ? INBOX_QUERY : INBOX_QUERY + " from:me";
+  GmailApp.search(query).forEach(thread =>
+    thread.getMessages().filter(msg => msg.isUnread()).forEach(msg => {
+      // Mail from anyone not on the roll is left alone: no reply, still unread.
+      if (roll.indexOf(address(msg.getFrom())) === -1) return;
+      handleSenateMessage(msg);
+      msg.markRead();
+    })
   );
 }
 
-/**
- * Logs a valid motion to the Senate Motions Log Google Sheet.
- */
-function logMotionToSheet(timestamp, sender, subject, commandType, body) {
-  var sheet = SpreadsheetApp.openById("1E50DGPYMcPyQAjgO8H_1ztV4wRvE4CZeT6btJmaGUP8").getSheetByName("Motions");
-  sheet.appendRow([timestamp, sender, subject, commandType, body]);
-}
+function handleSenateMessage(msg) {
+  const body = msg.getPlainBody();
+  const act = parseAct(body);
 
-
-
-/**
- * Updates vote counts for the latest 'In Voting' ROGO motion by subject.
- */
-function recordVote(subject, voteType) {
-  var sheet = SpreadsheetApp.openById("1E50DGPYMcPyQAjgO8H_1ztV4wRvE4CZeT6btJmaGUP8").getSheetByName("Motions");
-  var data = sheet.getDataRange().getValues();
-  var candidates = [];
-
-  for (var i = 1; i < data.length; i++) {
-    Logger.log(data[i]);
-    if (
-      data[i][2] === subject &&
-      data[i][3] === "ROGO" &&
-      data[i][5] === "In Voting"
-    ) {
-      candidates.push({ index: i, timestamp: new Date(data[i][0]) });
-    }
-  }
-
-  if (candidates.length === 0) {
-    Logger.log("⚠️ No voting-eligible motion found for: " + subject);
+  if (!act.command) {
+    const asked = /AUXILIUM|OPEM/i.test(msg.getSubject());
+    if (act.invoked || asked) reply(msg, helpMessage());
     return;
   }
 
-  // Use the latest matching ROGO
-  candidates.sort((a, b) => b.timestamp - a.timestamp);
-  var idx = candidates[0].index;
-  var row = data[idx];
+  const sender = address(msg.getFrom());
+  const subject = plainSubject(msg.getSubject());
 
-  // Force values into integers
-  row[6] = parseInt(row[6]) || 0; // FAVEO
-  row[7] = parseInt(row[7]) || 0; // ANTIQVO
-  row[8] = parseInt(row[8]) || 0; // ABSTINEO
-
-  if (voteType === "FAVEO") row[6]++;
-  else if (voteType === "ANTIQVO") row[7]++;
-  else if (voteType === "ABSTINEO") row[8]++;
-
-  Logger.log(`🔢 Updated vote totals → FAVEO: ${row[6]}, ANTIQVO: ${row[7]}, ABSTINEO: ${row[8]}`);
-
-  // Write updated values back to the sheet
-  sheet.getRange(idx + 1, 7, 1, 3).setValues([[row[6], row[7], row[8]]]);
-}
-
-/**
- * Updates the status of a motion in the sheet.
- */
-function updateMotionStatus(subject, newStatus) {
-  var sheet = SpreadsheetApp.openById("1E50DGPYMcPyQAjgO8H_1ztV4wRvE4CZeT6btJmaGUP8").getSheetByName("Motions");
-  var data = sheet.getDataRange().getValues();
-  for (var i = 1; i < data.length; i++) {
-    if (data[i][2] === subject && data[i][3] === "ROGO") {
-      sheet.getRange(i + 1, 6).setValue(newStatus);
-      return;
-    }
+  if (act.command === "ROGO") {
+    const number = nextNumber();
+    logRow(sender, subject, "ROGO", body, "Proposed", number);
+    reply(msg, "📜 Scriba Senatus acknowledges your ROGO, entered as " + number + ". Awaiting SECONDO:");
+    return;
   }
-}
 
+  const motion = openMotion(subject);
+  if (!motion) {
+    reply(msg, "⚠️ No open motion bears the subject “" + subject + "”. Reply in the thread of the motion you mean.");
+    return;
+  }
 
-
-function runScribaTests() {
-  Logger.log("🧪 BEGIN TESTING SCRIBA SENATUS 🧪");
-
-  test_isFormalSenateAct();
-
-  Logger.log("✅ All tests completed.");
-}
-
-function assertEqual(actual, expected, label) {
-  if (actual === expected) {
-    Logger.log("✅ PASS: " + label);
+  if (act.command === "SECONDO") {
+    setStatus(motion, "Seconded");
+    logRow(sender, subject, "SECONDO", body, "", motion.number);
+    reply(msg, "📣 SECONDO received for " + motion.number + ". Debate may now commence.");
+  } else if (act.command === "DISCESSIO") {
+    setStatus(motion, "In Voting");
+    logRow(sender, subject, "DISCESSIO", body, "", motion.number);
+    reply(msg, "🗳️ DISCESSIO received for " + motion.number + ". Senators may cast their votes with FAVEO, ANTIQVO, or ABSTINEO.");
+  } else if (motion.status !== "In Voting") {
+    reply(msg, "⚠️ Voting on " + motion.number + " is not open.");
   } else {
-    Logger.log("❌ FAIL: " + label + " | expected: " + expected + ", got: " + actual);
+    logRow(sender, subject, act.command, body, "", motion.number);
+    reply(msg, "🗳️ Vote recorded on " + motion.number + ": " + act.command);
+    concludeIfQuorum(motion);
   }
 }
 
-function test_isFormalSenateAct() {
-  Logger.log("▶ Testing isFormalSenateAct()...");
-
-  // Valid ROGO
-  let motion = "PATRIBUS CONSCRIPTIS:\n\nROGO: Let us build a colonnade.";
-  let result1 = isFormalSenateAct(motion);
-  assertEqual(result1.isValid, true, "Recognizes valid ROGO motion");
-  assertEqual(result1.commandType, "ROGO", "Classifies ROGO");
-
-  // Invocation but no command
-  let malformed = "PATRIBUS CONSCRIPTIS:\n\nI have a thought.";
-  let result2 = isFormalSenateAct(malformed);
-  assertEqual(result2.isValid, false, "Fails without command");
-  assertEqual(result2.invocationFound, true, "Finds invocation");
-  assertEqual(result2.commandFound, false, "No command found");
-
-  // Valid vote
-  let vote = "PATRIBUS CONSCRIPTIS:\n\nFAVEO";
-  let result3 = isFormalSenateAct(vote);
-  assertEqual(result3.isValid, true, "Recognizes vote with FAVEO");
-  assertEqual(result3.commandType, "VOTE", "Classifies vote as VOTE");
-
-  // Valid SECONDO
-  let second = "PATRIBUS CONSCRIPTIS:\n\nSECONDO: I affirm the motion.";
-  let result4 = isFormalSenateAct(second);
-  assertEqual(result4.isValid, true, "Recognizes valid SECONDO motion");
-  assertEqual(result4.commandType, "SECONDO", "Classifies SECONDO");
-
-  // Valid DISCESSIO
-  let discessio = "PATRIBUS CONSCRIPTIS:\n\nDISCESSIO: Let the vote begin.";
-  let result5 = isFormalSenateAct(discessio);
-  assertEqual(result5.isValid, true, "Recognizes DISCESSIO");
-  assertEqual(result5.commandType, "DISCESSIO", "Classifies DISCESSIO");
-
-  // Garbage message
-  let noise = "dearest friends, it is time";
-  let result6 = isFormalSenateAct(noise);
-  assertEqual(result6.isValid, false, "Ignores nonsense");
-  assertEqual(result6.invocationFound, false, "No invocation");
-  assertEqual(result6.commandFound, false, "No command");
+/** The first command on a line of its own, if the Senate was addressed first. */
+function parseAct(body) {
+  let invoked = false;
+  for (const raw of body.split(/\r\n|\r|\n/)) {
+    const line = raw.trim().toUpperCase();
+    if (!invoked) {
+      invoked = line.startsWith("PATRIBUS CONSCRIPTIS");
+      continue;
+    }
+    const proposal = line.match(/^(ROGO|SECONDO|DISCESSIO):/);
+    if (proposal) return { invoked, command: proposal[1] };
+    if (VOTES.indexOf(line) !== -1) return { invoked, command: line };
+  }
+  return { invoked, command: null };
 }
 
+/** Counts each senator's latest vote, and declares the result once a quorum has voted. */
+function concludeIfQuorum(motion) {
+  const latest = {};
+  rows().forEach(row => {
+    if (row[COL.number] === motion.number && VOTES.indexOf(row[COL.command]) !== -1) latest[row[COL.sender]] = row[COL.command];
+  });
+  const tally = VOTES.map(v => Object.keys(latest).filter(s => latest[s] === v).length);
+  const sheet = tab("Motions");
+  sheet.getRange(motion.row, COL.faveo + 1, 1, 3).setValues([tally]);
 
+  // Lex Orationis 3.3: half the roll plus one must vote; most votes carries.
+  if (tally[0] + tally[1] + tally[2] < Math.ceil(senators().length * 0.5 + 1)) return;
+  const status = tally[0] > tally[1] ? "Passed" : "Failed";
+  setStatus(motion, status);
+  if (status === "Passed") tab("Consulta").appendRow([motion.number, new Date(), consultum(motion, tally, new Date())]);
+  GmailApp.sendEmail(Session.getActiveUser().getEmail(), "Senate Vote Result: " + motion.number,
+    "🧾 Voting concluded. " + motion.number + " " + status + " with " + tally[0] + " FAVEO / " + tally[1] + " ANTIQVO / " + tally[2] + " ABSTINEO.");
+}
 
-/**
- * Tallies votes and declares outcome if quorum and majority reached.
- */
-function checkVoteOutcome(subject) {
-  const sheet = SpreadsheetApp.openById("1E50DGPYMcPyQAjgO8H_1ztV4wRvE4CZeT6btJmaGUP8").getSheetByName("Motions");
-  const data = sheet.getDataRange().getValues();
-  const quorum = Math.ceil(getSenatorCount() * 0.5 + 1);
-  const index = data.findIndex(row => row[2] === subject && row[4] === "ROGO");
+/** A passed motion as Markdown. */
+function consultum(motion, tally, date) {
+  const second = rows().filter(r => r[COL.number] === motion.number && r[COL.command] === "SECONDO")[0];
+  const text = motion.body.split(/\r\n|\r|\n/).filter(l => !/^\s*(PATRIBUS CONSCRIPTIS|>)/i.test(l)).join("\n").trim();
+  return [
+    "# " + motion.number + ": " + motion.subject, "",
+    text.replace(/^ROGO:\s*/i, ""), "",
+    "- Proposed by " + motion.sender,
+    "- Seconded by " + (second ? second[COL.sender] : "no one on record"),
+    "- FAVEO " + tally[0] + ", ANTIQVO " + tally[1] + ", ABSTINEO " + tally[2],
+    "- Passed " + date.toISOString().slice(0, 10), ""
+  ].join("\n");
+}
 
-  if (index > 0) {
-    const row = data[index];
-    const votesFor = row[6] || 0;
-    const votesAgainst = row[7] || 0;
-    const abstain = row[8] || 0;
-    const totalVotes = votesFor + votesAgainst + abstain;
-
-    if (totalVotes >= quorum) {
-      const passed = votesFor > votesAgainst;
-      const status = passed ? "Passed" : "Failed";
-      sheet.getRange(index + 1, 6).setValue(status);
-
-      const result = `🧾 Voting concluded. Motion ${status} with ${votesFor} FAVEO / ${votesAgainst} ANTIQVO / ${abstain} ABSTINEO.`;
-      GmailApp.sendEmail(Session.getActiveUser().getEmail(), "Senate Vote Result", result);
+/** The latest motion with this subject that has not been decided. */
+function openMotion(subject) {
+  const all = rows();
+  for (let i = all.length - 1; i >= 0; i--) {
+    const r = all[i];
+    if (r[COL.command] === "ROGO" && r[COL.number] && plainSubject(r[COL.subject]) === subject &&
+        r[COL.status] !== "Passed" && r[COL.status] !== "Failed") {
+      return { row: i + 2, number: r[COL.number], subject, sender: r[COL.sender], body: r[COL.body], status: r[COL.status] };
     }
   }
+  return null;
 }
 
-/**
- * Returns total number of senators on the Censor's roll.
- * For now this is hardcoded; in the future this should query a sheet or config.
- */
-function getSenatorCount() {
-  return 7; // Provisional value; replace with actual list length if needed
+/** SC-RPV-<year>-<nn>, counting from the highest already given this year. */
+function nextNumber() {
+  const prefix = "SC-RPV-" + new Date().getFullYear() + "-";
+  const used = rows().map(r => String(r[COL.number] || "")).filter(n => n.startsWith(prefix)).map(n => parseInt(n.slice(prefix.length), 10));
+  return prefix + String(Math.max(0, ...used) + 1).padStart(2, "0");
+}
+
+function senators() {
+  return tab("Roll").getDataRange().getValues().map(r => address(String(r[0]))).filter(a => a.indexOf("@") !== -1);
+}
+
+/** The Motions rows below the heading. */
+function rows() {
+  return tab("Motions").getDataRange().getValues().slice(1);
+}
+
+function logRow(sender, subject, command, body, status, number) {
+  tab("Motions").appendRow([new Date(), sender, subject, command, body, status, "", "", "", number]);
+}
+
+function setStatus(motion, status) {
+  tab("Motions").getRange(motion.row, COL.status + 1).setValue(status);
+}
+
+function reply(msg, text) {
+  if (isLive()) msg.reply(text);
+  else GmailApp.sendEmail(Session.getActiveUser().getEmail(), "[Scriba test] " + msg.getSubject(), text);
+}
+
+function address(from) {
+  const inside = from.match(/<([^>]+)>/);
+  return (inside ? inside[1] : from).trim().toLowerCase();
+}
+
+function plainSubject(subject) {
+  return subject.replace(/^(\s*(re|fwd?)\s*:\s*)+/i, "").trim();
+}
+
+function helpMessage() {
+  return [
+    "PATRIBUS CONSCRIPTIS:", "",
+    "📜 Scriba Senatus stands ready to serve.", "",
+    "To submit a valid motion, begin your message body with:", "",
+    "  PATRIBUS CONSCRIPTIS:", "",
+    "And follow it with a command phrase on its own line, such as:", "",
+    "  ROGO: That we hold a festival in the forum.", "",
+    "Other recognized commands include:", "",
+    "  SECONDO:", "  DISCESSIO:", "  FAVEO / ANTIQVO / ABSTINEO", "",
+    "May your words find form in the voice of the Senate."
+  ].join("\n");
 }
